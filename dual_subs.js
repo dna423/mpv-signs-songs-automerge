@@ -1,7 +1,7 @@
 // ==============================================================================
 // The Auto-Merger Dual Subtitle Engine
 // Silently extracts tracks, mathematically scales canvases, and layers perfectly!
-// Includes Signs & Songs extraction mode (ctrl+shift+s), Instant JS Font Resizing (Shift+F / Shift+G),
+// Includes Signs & Songs extraction mode (ctrl+alt+shift+s), Instant JS Font Resizing (Shift+F / Shift+G),
 // Universal F12 Audio Syncing, and Automatic Sub-Delay Baking on Merge.
 // ==============================================================================
 
@@ -154,10 +154,11 @@ function getFFmpegExecutable() {
 // Helper: Parse ASS Format: header line to get column indices
 function parseAssFormat(line) {
     var cols = line.substring(line.indexOf(":") + 1).split(",");
-    var map = { style: 3, text: 9 };
+    var map = { style: 3, actor: 4, text: 9 };
     for (var i = 0; i < cols.length; i++) {
         var c = cols[i].trim().toLowerCase();
         if (c === "style") map.style = i;
+        if (c === "name" || c === "actor") map.actor = i;
         if (c === "text") map.text = i;
     }
     return map;
@@ -172,7 +173,7 @@ function isTextSignLike(str) {
     if (/\b(season|episode|ep\b|part|chapter|act)\b/i.test(s)) return true;
 
     var alphaOnly = s.replace(/[^a-zA-Z]/g, "");
-    if (alphaOnly.length >= 4) {
+    if (alphaOnly.length >= 3) {
         var upperCount = alphaOnly.replace(/[^A-Z]/g, "").length;
         if (upperCount / alphaOnly.length > 0.8) return true;
     }
@@ -188,17 +189,25 @@ function isSignOrSongLine(line, formatMap) {
     var parts = content.split(',');
     
     var styleIdx = (formatMap && formatMap.style !== undefined) ? formatMap.style : 3;
+    var actorIdx = (formatMap && formatMap.actor !== undefined) ? formatMap.actor : 4;
     var textIdx = (formatMap && formatMap.text !== undefined) ? formatMap.text : 9;
 
     if (parts.length <= styleIdx) return true;
 
     var styleName = (parts[styleIdx] || "").trim().toLowerCase();
+    var actorName = (parts.length > actorIdx ? parts[actorIdx] : "").trim().toLowerCase();
     var textCol = parts.slice(textIdx).join(',');
 
+    // 1. Check Actor / Name field for explicit sign keywords (using word boundaries)
+    var signActorRegex = /\b(text|sign|title|song|lyric|op\d*|ed\d*|opening|ending|typeset|caption|s&s|info|note)\b/i;
+    if (signActorRegex.test(actorName)) return true;
+
+    // 2. Strong explicit sign tags (positioning, vector drawing, clip, rotation, font spacing, inline font change)
     var hasExplicitSignTag = false;
     var signTagRegexes = [
         /\\pos\(/i, /\\move\(/i, /\\frz/i, /\\frx/i, /\\fry/i,
-        /\\p[1-8]/i, /\\clip\(/i, /\\iclip\(/i, /\\org\(/i, /\\fax/i, /\\fay/i
+        /\\p[1-8]/i, /\\clip\(/i, /\\iclip\(/i, /\\org\(/i, /\\fax/i, /\\fay/i,
+        /\\fn[^\}\\]+/i, /\\fsp/i
     ];
     for (var i = 0; i < signTagRegexes.length; i++) {
         if (signTagRegexes[i].test(textCol)) {
@@ -206,35 +215,34 @@ function isSignOrSongLine(line, formatMap) {
             break;
         }
     }
-
-    if (styleName === "bottomcenter") {
-        return hasExplicitSignTag;
-    }
-
-    if (styleName === "topcenter") {
-        if (hasExplicitSignTag) return true;
-        return isTextSignLike(textCol);
-    }
-
-    var dialogueStyleKeywords = ["main", "default", "flashback", "italic", "overlap", "dialogue", "top", "bottom", "narrator", "thought"];
-    for (var i = 0; i < dialogueStyleKeywords.length; i++) {
-        if (styleName.indexOf(dialogueStyleKeywords[i]) !== -1) {
-            if (!hasExplicitSignTag) return false;
-        }
-    }
-
-    var signStyleKeywords = ["sign", "title", "song", "lyric", "op", "ed", "insert", "typeset", "s&s", "logo", "chapter", "caption"];
-    for (var i = 0; i < signStyleKeywords.length; i++) {
-        if (styleName.indexOf(signStyleKeywords[i]) !== -1) return true;
-    }
-
     if (hasExplicitSignTag) return true;
 
+    // 3. Fades + Custom styling combinations
+    var hasFade = /\\fad\(/i.test(textCol) || /\\fade\(/i.test(textCol);
+    var hasColorOverride = /\\c&/i.test(textCol) || /\\1c&/i.test(textCol) || /\\3c&/i.test(textCol);
+    if (hasFade && (hasColorOverride || styleName.indexOf("default") === -1)) return true;
+
+    // 4. Alignment tags: \an1, \an3, \an4, \an5, \an6, \an7, \an9 are ALWAYS signs
+    // \an8 (top center) is only a sign if it has extra styling (color/font/fade), avoiding overlap dialogue false positives
     var anMatch = textCol.match(/\\an([1-9])/);
     if (anMatch) {
         var anVal = parseInt(anMatch[1], 10);
         if (anVal !== 2 && anVal !== 8) return true;
+        if (anVal === 8 && (hasColorOverride || hasFade || /\\fs/i.test(textCol))) return true;
     }
+
+    // 5. Style-based checks with word boundaries (avoids 'op' matching 'top' in 'Default - Top')
+    if (styleName === "bottomcenter") return false;
+
+    if (styleName === "topcenter") {
+        return isTextSignLike(textCol);
+    }
+
+    var signStyleRegex = /\b(sign|title|song|lyric|op\d*|ed\d*|opening|ending|insert|typeset|s&s|logo|chapter|caption)\b/i;
+    if (signStyleRegex.test(styleName)) return true;
+
+    var dialogueStyleRegex = /\b(main|default|flashback|italic|overlap|dialogue|top|bottom|narrator|thought)\b/i;
+    if (dialogueStyleRegex.test(styleName)) return false;
 
     return false;
 }
@@ -272,9 +280,6 @@ function fastScaleAssInPlace(filePath, multiplier) {
                     parts[2] = Math.round(parseFloat(parts[2]) * multiplier).toString();
                     if (parts.length > 16) parts[16] = (parseFloat(parts[16]) * multiplier).toFixed(1);
                     if (parts.length > 17) parts[17] = (parseFloat(parts[17]) * multiplier).toFixed(1);
-                    if (parts.length > 19) parts[19] = Math.round(parseFloat(parts[19]) * multiplier).toString();
-                    if (parts.length > 20) parts[20] = Math.round(parseFloat(parts[20]) * multiplier).toString();
-                    if (parts.length > 21) parts[21] = Math.round(parseFloat(parts[21]) * multiplier).toString();
                     line = "Style: " + parts.join(',');
                 }
             }
@@ -324,10 +329,18 @@ function fastScaleAssInPlace(filePath, multiplier) {
             }
         }
     }
-    if (activeId !== -1) {
-        mp.commandv("sub-remove", activeId);
+    try {
+        if (activeId !== -1) {
+            mp.commandv("sub-reload", activeId);
+        } else {
+            mp.commandv("sub-reload");
+        }
+    } catch(e) {
+        if (activeId !== -1) {
+            mp.commandv("sub-remove", activeId);
+        }
+        mp.commandv("sub-add", filePath);
     }
-    mp.commandv("sub-add", filePath);
     return true;
 }
 
@@ -337,13 +350,8 @@ function getActiveMergedTrackPath() {
     for (var i = 0; i < tracks.length; i++) {
         if (tracks[i].type === "sub" && tracks[i].selected && tracks[i].external && tracks[i]["external-filename"]) {
             var fn = tracks[i]["external-filename"];
-            if (fn.indexOf("merged_live.ass") !== -1) return fn;
-            if (fn.toLowerCase().indexOf(".ass") !== -1) {
-                try {
-                    var content = mp.utils.read_file(fn);
-                    if (content && content.indexOf("Sec_") !== -1) return fn;
-                } catch(e) {}
-            }
+            if (fn.indexOf("merged_live.ass") !== -1 || fn.indexOf("jimaku_live_track.ass") !== -1) return fn;
+            if (fn.toLowerCase().indexOf(".ass") !== -1 || fn.toLowerCase().indexOf(".ssa") !== -1) return fn;
         }
     }
     return null;
@@ -356,9 +364,11 @@ function isMergedTrackActive() {
 function handleSmartScale(multiplier) {
     var activePath = getActiveMergedTrackPath();
     if (activePath) {
-        fastScaleAssInPlace(activePath, multiplier);
-        notify("Primary Subtitles Scaled!");
+        if (fastScaleAssInPlace(activePath, multiplier)) {
+            mp.set_property("sub-ass-override", "no");
+        }
     } else {
+        mp.set_property("sub-ass-override", "scale");
         mp.commandv("add", "sub-scale", multiplier > 1 ? 0.1 : -0.1);
     }
 }
@@ -392,24 +402,53 @@ function mergeSubtitles(signsOnly) {
     }
 
     if (!secSid) {
-        for (var i = 0; i < tracks.length; i++) {
-            if (tracks[i].type === "sub" && tracks[i].id !== sid) {
-                var title = (tracks[i].title || "").toLowerCase();
-                var extName = (tracks[i]["external-filename"] || "").toLowerCase();
+        if (signsOnly) {
+            for (var i = 0; i < tracks.length; i++) {
+                if (tracks[i].type === "sub" && tracks[i].id !== sid) {
+                    var title = (tracks[i].title || "").toLowerCase();
+                    var extName = (tracks[i]["external-filename"] || "").toLowerCase();
+                    var lang = (tracks[i].lang || "").toLowerCase();
 
-                if (title.indexOf("sign") !== -1 || title.indexOf("song") !== -1 ||
-                    extName.indexOf("sign") !== -1 || extName.indexOf("song") !== -1) {
-                    secSid = tracks[i].id;
-                    mp.set_property_number("secondary-sid", secSid);
-                    notify("Auto-detected Signs track: " + (tracks[i].title || "Track " + secSid));
-                    break;
+                    if (lang.indexOf("eng") !== -1 || lang.indexOf("en") !== -1 ||
+                        title.indexOf("english") !== -1 || title.indexOf("eng") !== -1 ||
+                        extName.indexOf(".en.") !== -1 || extName.indexOf("english") !== -1 || extName.indexOf("eng") !== -1) {
+                        secSid = tracks[i].id;
+                        mp.set_property_number("secondary-sid", secSid);
+                        notify("Auto-detected English track: " + (tracks[i].title || tracks[i].lang || "Track " + secSid));
+                        break;
+                    }
+                }
+            }
+            if (!secSid) {
+                for (var i = 0; i < tracks.length; i++) {
+                    if (tracks[i].type === "sub" && tracks[i].id !== sid) {
+                        secSid = tracks[i].id;
+                        mp.set_property_number("secondary-sid", secSid);
+                        notify("Auto-detected Secondary track: " + (tracks[i].title || "Track " + secSid));
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (var i = 0; i < tracks.length; i++) {
+                if (tracks[i].type === "sub" && tracks[i].id !== sid) {
+                    var title = (tracks[i].title || "").toLowerCase();
+                    var extName = (tracks[i]["external-filename"] || "").toLowerCase();
+
+                    if (title.indexOf("sign") !== -1 || title.indexOf("song") !== -1 ||
+                        extName.indexOf("sign") !== -1 || extName.indexOf("song") !== -1) {
+                        secSid = tracks[i].id;
+                        mp.set_property_number("secondary-sid", secSid);
+                        notify("Auto-detected Signs track: " + (tracks[i].title || "Track " + secSid));
+                        break;
+                    }
                 }
             }
         }
     }
 
     if (!secSid) {
-        notify("No 'Signs' or 'Signs & Songs' track found. Please select manually!");
+        notify("No secondary track found. Please select manually!");
         return;
     }
 
@@ -642,11 +681,24 @@ function mergeSubtitles(signsOnly) {
                         }
                     }
 
+                    // Scale per-event MarginL (col 5), MarginR (col 6), and MarginV (col 7)
+                    if (scale !== 1.0) {
+                        var mL = parseFloat(parts[5]);
+                        if (!isNaN(mL) && mL !== 0) parts[5] = Math.round(mL * scale).toString();
+                        var mR = parseFloat(parts[6]);
+                        if (!isNaN(mR) && mR !== 0) parts[6] = Math.round(mR * scale).toString();
+                        var mV = parseFloat(parts[7]);
+                        if (!isNaN(mV) && mV !== 0) parts[7] = Math.round(mV * scale).toString();
+                    }
+
                     var dataCols = parts.slice(0, 9);
                     var textCol = parts.slice(9).join(',');
                     
                     textCol = textCol.replace(/\\fs(\d+(?:\.\d+)?)/g, function(m, num) { return "\\fs" + (parseFloat(num) * scale).toFixed(1); });
                     textCol = textCol.replace(/\\pos\(([^,]+),([^\)]+)\)/g, function(m, x, y) { return "\\pos(" + (parseFloat(x) * scale).toFixed(1) + "," + (parseFloat(y) * scale).toFixed(1) + ")"; });
+                    textCol = textCol.replace(/\\move\(([^,]+),([^,]+),([^,]+),([^\)]+)\)/g, function(m, x1, y1, x2, y2) {
+                        return "\\move(" + (parseFloat(x1) * scale).toFixed(1) + "," + (parseFloat(y1) * scale).toFixed(1) + "," + (parseFloat(x2) * scale).toFixed(1) + "," + (parseFloat(y2) * scale).toFixed(1) + ")";
+                    });
                     
                     pEvents.push("Dialogue: " + dataCols.join(',') + "," + textCol);
                 }

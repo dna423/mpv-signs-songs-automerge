@@ -8,7 +8,8 @@
 var options = {
     // Optional: Fill this in if auto-detection fails or you want a custom binary location
 	// example     ffmpeg_path: "C:/ffmpeg/bin/ffmpeg.exe" 
-    ffmpeg_path: "" 
+    ffmpeg_path: "",
+    alass_path: ""
 };
 
 function notify(message, duration) {
@@ -126,6 +127,431 @@ function syncFirstLineToCurrentPos() {
     var delay = currentTime - firstSubTime;
     mp.set_property_number("sub-delay", delay);
     notify("Primary Sub Synced (" + (delay > 0 ? "+" : "") + delay.toFixed(2) + "s)");
+}
+
+// 3b. Automated Sub-to-Sub Alass Alignment Engine (F11)
+function getAlassExecutable() {
+    if (options.alass_path && mp.utils && mp.utils.file_info(options.alass_path)) {
+        return options.alass_path;
+    }
+
+    var candidates = [
+        "~~/alass-windows64/bin/alass-cli.exe",
+        "~~/alass-cli.exe",
+        "~~/utils/alass-cli.exe",
+        "~~/alass.exe",
+        "~~/utils/alass.exe"
+    ];
+
+    for (var i = 0; i < candidates.length; i++) {
+        var expanded = mp.command_native(["expand-path", candidates[i]]);
+        if (mp.utils && mp.utils.file_info(expanded)) {
+            return expanded;
+        }
+    }
+
+    return "alass-cli";
+}
+
+function extractAlassError(result, error) {
+    var err = "";
+    if (result) {
+        if (result.stderr && result.stderr.trim()) {
+            err = result.stderr.trim();
+        } else if (result.stdout && result.stdout.trim()) {
+            var outLines = result.stdout.trim().split(/\r?\n/);
+            for (var li = 0; li < outLines.length; li++) {
+                var line = outLines[li].trim();
+                if (line.toLowerCase().indexOf("error") !== -1) {
+                    err = line;
+                    break;
+                }
+            }
+            if (!err && outLines.length > 0) {
+                err = outLines[outLines.length - 1].trim();
+            }
+        }
+    }
+    return err || error || "Status " + (result ? result.status : "unknown");
+}
+
+function parseAlassBlocks(stdout) {
+    var pattern = /shifted block of (\d+) subtitles with length [^\n\r]+ by (-?)(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)/g;
+    var match;
+    var blocks = [];
+    while ((match = pattern.exec(stdout || "")) !== null) {
+        var count = parseInt(match[1], 10);
+        var sign = match[2] === "-" ? -1 : 1;
+        var hrs = match[3] ? parseInt(match[3], 10) : 0;
+        var mins = parseInt(match[4], 10);
+        var secs = parseFloat(match[5]);
+        blocks.push({ count: count, delay: sign * (hrs * 3600 + mins * 60 + secs) });
+    }
+    blocks.sort(function(a, b) { return b.count - a.count; });
+    return blocks;
+}
+
+function parseSrtStartSeconds(line) {
+    var m = (line || "").split("-->")[0].trim().match(/(\d+):(\d+):(\d+)[.,](\d+)/);
+    if (!m) return null;
+    return parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseInt(m[3], 10) + parseInt(m[4], 10) / 1000;
+}
+
+function mergeAlassHybrid(subPath, audioPath, targetExt, maxDeltaSec) {
+    var subText = mp.utils.read_file(subPath);
+    var audText = mp.utils.read_file(audioPath);
+    if (!subText || !audText) return { ok: false, reason: "read failed" };
+
+    var subLines = subText.split(/\r?\n/);
+    var audLines = audText.split(/\r?\n/);
+    if (subLines.length !== audLines.length) {
+        return { ok: false, reason: "line count mismatch" };
+    }
+
+    var isSrt = targetExt === ".srt";
+    var outLines = [];
+    var keptAudio = 0;
+    var keptSub = 0;
+
+    for (var i = 0; i < subLines.length; i++) {
+        var sLine = subLines[i];
+        var aLine = audLines[i];
+        var sTime = null;
+        var aTime = null;
+
+        if (isSrt) {
+            if (sLine.indexOf("-->") !== -1 && aLine.indexOf("-->") !== -1) {
+                sTime = parseSrtStartSeconds(sLine);
+                aTime = parseSrtStartSeconds(aLine);
+            }
+        } else {
+            if (sLine.indexOf("Dialogue:") === 0 && aLine.indexOf("Dialogue:") === 0) {
+                var sParts = sLine.substring(9).split(",");
+                var aParts = aLine.substring(9).split(",");
+                if (sParts.length > 2 && aParts.length > 2) {
+                    sTime = parseAssTimeToSeconds(sParts[1]);
+                    aTime = parseAssTimeToSeconds(aParts[1]);
+                }
+            }
+        }
+
+        if (sTime !== null && aTime !== null) {
+            if (Math.abs(aTime - sTime) <= maxDeltaSec) {
+                outLines.push(aLine);
+                keptAudio++;
+            } else {
+                outLines.push(sLine);
+                keptSub++;
+            }
+        } else {
+            outLines.push(sLine);
+        }
+    }
+
+    if (keptAudio > 0 && keptSub > 0) {
+        mp.utils.write_file("file://" + audioPath, outLines.join("\n"));
+    }
+
+    return { ok: true, keptAudio: keptAudio, keptSub: keptSub };
+}
+
+function loadSyncedSubTrack(filePath, tagSubstring) {
+    mp.set_property_number("sub-delay", 0);
+    var currentTracks = mp.get_property_native("track-list") || [];
+    for (var ti = 0; ti < currentTracks.length; ti++) {
+        if (currentTracks[ti].type === "sub" && currentTracks[ti].external &&
+            currentTracks[ti]["external-filename"] &&
+            currentTracks[ti]["external-filename"].indexOf(tagSubstring) !== -1) {
+            mp.commandv("sub-remove", currentTracks[ti].id);
+        }
+    }
+    mp.commandv("sub-add", filePath);
+    mp.set_property_number("sub-delay", 0);
+}
+
+function alassSyncPrimary() {
+    if (isMergedTrackActive()) {
+        notify("Subtitles are already merged! Press ctrl+s or ctrl+alt+shift+s to unmerge first.", 4);
+        return;
+    }
+
+    var sid = mp.get_property_number("sid");
+    if (!sid) {
+        notify("Please select a Primary subtitle track first!", 4);
+        return;
+    }
+
+    var tracks = mp.get_property_native("track-list");
+    if (!tracks) return;
+
+    function isSignsTrack(t) {
+        var title = (t.title || "").toLowerCase();
+        var extName = (t["external-filename"] || "").toLowerCase();
+        return title.indexOf("sign") !== -1 || title.indexOf("song") !== -1 ||
+               extName.indexOf("sign") !== -1 || extName.indexOf("song") !== -1;
+    }
+
+    function isExcludedRefTrack(t) {
+        var fn = (t["external-filename"] || "").toLowerCase();
+        return fn.indexOf("temp_alass_") !== -1 || fn.indexOf("merged_live.ass") !== -1 || fn.indexOf("jimaku_live_track") !== -1;
+    }
+
+    var rawSecSid = mp.get_property_number("secondary-sid");
+    var secSid = null;
+    if (rawSecSid) {
+        for (var i = 0; i < tracks.length; i++) {
+            if (tracks[i].type === "sub" && tracks[i].id === rawSecSid && !isSignsTrack(tracks[i]) && !isExcludedRefTrack(tracks[i])) {
+                secSid = rawSecSid;
+                break;
+            }
+        }
+    }
+
+    if (!secSid) {
+        // Auto-detect full English dialogue track (explicitly skipping Signs/Songs tracks)
+        for (var i = 0; i < tracks.length; i++) {
+            if (tracks[i].type === "sub" && tracks[i].id !== sid && !isSignsTrack(tracks[i]) && !isExcludedRefTrack(tracks[i])) {
+                var title = (tracks[i].title || "").toLowerCase();
+                var extName = (tracks[i]["external-filename"] || "").toLowerCase();
+                var lang = (tracks[i].lang || "").toLowerCase();
+
+                if (lang.indexOf("eng") !== -1 || lang.indexOf("en") !== -1 ||
+                    title.indexOf("english") !== -1 || title.indexOf("eng") !== -1 ||
+                    extName.indexOf(".en.") !== -1 || extName.indexOf("english") !== -1 || extName.indexOf("eng") !== -1) {
+                    secSid = tracks[i].id;
+                    break;
+                }
+            }
+        }
+        // Fallback to any non-signs, non-temp dialogue track
+        if (!secSid) {
+            for (var i = 0; i < tracks.length; i++) {
+                if (tracks[i].type === "sub" && tracks[i].id !== sid && !isSignsTrack(tracks[i]) && !isExcludedRefTrack(tracks[i])) {
+                    secSid = tracks[i].id;
+                    break;
+                }
+            }
+        }
+    }
+
+    var pTrack = null, sTrack = null;
+    var jimakuOrigTrack = null;
+    var internalSubCount = 0;
+
+    for (var i = 0; i < tracks.length; i++) {
+        if (tracks[i].type === "sub") {
+            var trackInfo = { external: tracks[i].external, filename: tracks[i]["external-filename"], si: internalSubCount };
+            if (tracks[i].id === sid) {
+                pTrack = trackInfo;
+            }
+            if (secSid && tracks[i].id === secSid) {
+                sTrack = trackInfo;
+            }
+            if (tracks[i].external && tracks[i]["external-filename"] &&
+                tracks[i]["external-filename"].indexOf("jimaku_live_track") !== -1) {
+                jimakuOrigTrack = trackInfo;
+            }
+            if (!tracks[i].external) internalSubCount++;
+        }
+    }
+
+    // If re-running F11 while an alass-generated track is active, align from the original Jimaku track if still loaded
+    if (pTrack && pTrack.external && pTrack.filename &&
+        pTrack.filename.indexOf("temp_alass_") !== -1 && jimakuOrigTrack) {
+        pTrack = jimakuOrigTrack;
+    }
+
+    if (!pTrack) {
+        notify("Could not resolve Primary subtitle track.", 4);
+        return;
+    }
+
+    var videoPath = mp.get_property("path");
+    if (!videoPath || videoPath.indexOf("http") === 0) {
+        notify("Cannot align subtitles from a web stream!", 4);
+        return;
+    }
+
+    if (!videoPath.match(/^([a-zA-Z]:|[\\/])/)) {
+        var wd = mp.get_property("working-directory");
+        if (wd) videoPath = wd + "/" + videoPath;
+    }
+
+    var alassBin = getAlassExecutable();
+    var ffmpegBin = getFFmpegExecutable();
+
+    var tempP = save_path + "temp_primary.ass";
+    var tempS = save_path + "temp_secondary.ass";
+
+    var refPath = sTrack ? (sTrack.external ? sTrack.filename : tempS) : null;
+    var targetPath = pTrack.external ? pTrack.filename : tempP;
+
+    var extMatch = (targetPath || "").match(/\.[a-zA-Z0-9]+$/);
+    var targetExt = extMatch ? extMatch[0].toLowerCase() : ".ass";
+    var subOut = save_path + "temp_alass_sub" + targetExt;
+    var audioOut = save_path + "temp_alass_audio" + targetExt;
+    var audioWav = save_path + "temp_alass_audio.wav";
+
+    var ffmpegArgs = [ffmpegBin, "-y", "-v", "error"];
+    var needsExtraction = false;
+    var inputs = [];
+
+    function addExtractionInput(path) {
+        for (var idx = 0; idx < inputs.length; idx++) {
+            if (inputs[idx] === path) return idx;
+        }
+        ffmpegArgs.push("-i", path);
+        inputs.push(path);
+        return inputs.length - 1;
+    }
+
+    if (sTrack && !sTrack.external) {
+        var vIdx = addExtractionInput(videoPath);
+        ffmpegArgs.push("-map", vIdx + ":s:" + sTrack.si, tempS);
+        needsExtraction = true;
+    }
+
+    if (!pTrack.external) {
+        var vIdx2 = addExtractionInput(videoPath);
+        ffmpegArgs.push("-map", vIdx2 + ":s:" + pTrack.si, tempP);
+        needsExtraction = true;
+    }
+
+    var logBuffer = "";
+    function runAlassStage(stageLabel, stageRef, stageOut, cb) {
+        mp.command_native_async({
+            name: "subprocess",
+            capture_stdout: true,
+            capture_stderr: true,
+            args: [alassBin, "-g", stageRef, targetPath, stageOut]
+        }, function(success, result, error) {
+            logBuffer += "[" + new Date().toISOString() + "] Alass (" + stageLabel + "):\n" +
+                "  Ref: " + stageRef + "\n" +
+                "  Target: " + targetPath + "\n" +
+                "  Output: " + stageOut + "\n" +
+                "  Status: " + (result ? result.status : "null") + "\n" +
+                "  Stdout:\n" + (result && result.stdout ? result.stdout : "") + "\n" +
+                "  Stderr:\n" + (result && result.stderr ? result.stderr : "") + "\n";
+            try {
+                mp.utils.write_file("file://" + save_path + "alass_debug.log", logBuffer);
+            } catch(e) {}
+
+            if (!success || !result || result.status !== 0) {
+                cb(false, [], extractAlassError(result, error));
+                return;
+            }
+            var rawOut = result.stdout || "";
+            var tailOut = rawOut.length > 4096 ? rawOut.slice(-4096) : rawOut;
+            var blocks = parseAlassBlocks(tailOut);
+            logBuffer += "[" + new Date().toISOString() + "] Parsed " + blocks.length + " blocks for " + stageLabel + "\n";
+            try { mp.utils.write_file("file://" + save_path + "alass_debug.log", logBuffer); } catch(e) {}
+            cb(true, blocks, null);
+        });
+    }
+
+    function runAudioStage(subBlocks) {
+        logBuffer += "[" + new Date().toISOString() + "] Starting FFmpeg audio decode...\n";
+        try { mp.utils.write_file("file://" + save_path + "alass_debug.log", logBuffer); } catch(e) {}
+        mp.command_native_async({
+            name: "subprocess",
+            capture_stdout: true,
+            capture_stderr: true,
+            args: [ffmpegBin, "-y", "-v", "error", "-i", videoPath, "-vn", "-ac", "1", "-ar", "8000", "-f", "wav", audioWav]
+        }, function(aSuccess, aResult, aError) {
+            logBuffer += "[" + new Date().toISOString() + "] FFmpeg audio decode finished (status=" + (aResult ? aResult.status : "null") + ")\n";
+            try { mp.utils.write_file("file://" + save_path + "alass_debug.log", logBuffer); } catch(e) {}
+            if (!aSuccess || !aResult || aResult.status !== 0) {
+                var wavErr = (aResult && aResult.stderr ? aResult.stderr.trim() : aError) || "Audio decode failed";
+                print("[Dual Subs] Audio decode error: " + wavErr);
+                if (!subBlocks || subBlocks.length === 0) {
+                    notify("Alass audio extraction failed!", 4);
+                } else {
+                    notify("Kept Sub Sync (Audio decode failed)", 4);
+                }
+                return;
+            }
+
+            runAlassStage("Audio-VAD", audioWav, audioOut, function(ok, audioBlocks, err) {
+                if (!ok || audioBlocks.length === 0) {
+                    if (subBlocks && subBlocks.length > 0) {
+                        notify("Kept Sub Sync (Audio VAD found no match)", 4);
+                    } else {
+                        notify("Alass alignment failed! (" + (err || "No match") + ")", 5);
+                    }
+                    return;
+                }
+
+                var aMain = audioBlocks[0].delay;
+                var splitTag = audioBlocks.length > 1 ? ", " + audioBlocks.length + " splits" : "";
+
+                if (subBlocks && subBlocks.length > 0) {
+                    var hybrid = mergeAlassHybrid(subOut, audioOut, targetExt, 1.5);
+                    if (!hybrid.ok) {
+                        notify("Kept Sub Sync (Hybrid check failed: " + hybrid.reason + ")", 5);
+                        return;
+                    }
+                    if (hybrid.keptAudio === 0) {
+                        notify("Kept Sub Sync (Audio disagreed on all " + hybrid.keptSub + " lines > 1.5s)", 5);
+                        return;
+                    }
+                    loadSyncedSubTrack(audioOut, "temp_alass_audio");
+                    if (hybrid.keptSub === 0) {
+                        notify("Audio Synced (" + (aMain > 0 ? "+" : "") + aMain.toFixed(2) + "s | " + hybrid.keptAudio + " lines" + splitTag + ")", 5);
+                    } else {
+                        notify("Hybrid Audio Sync (" + hybrid.keptAudio + " audio, " + hybrid.keptSub + " sub-fallback)", 5);
+                    }
+                } else {
+                    loadSyncedSubTrack(audioOut, "temp_alass_audio");
+                    notify("Audio Synced (" + (aMain > 0 ? "+" : "") + aMain.toFixed(2) + "s" + splitTag + ")", 5);
+                }
+            });
+        });
+    }
+
+    function startPipeline() {
+        if (refPath) {
+            notify("Syncing via reference subs...", 2);
+            runAlassStage("Sub-to-Sub", refPath, subOut, function(ok, subBlocks, err) {
+                if (ok && subBlocks.length > 0) {
+                    logBuffer += "[" + new Date().toISOString() + "] Calling loadSyncedSubTrack(subOut)...\n";
+                    try { mp.utils.write_file("file://" + save_path + "alass_debug.log", logBuffer); } catch(e) {}
+                    loadSyncedSubTrack(subOut, "temp_alass_sub");
+                    logBuffer += "[" + new Date().toISOString() + "] Returned from loadSyncedSubTrack(subOut)\n";
+                    try { mp.utils.write_file("file://" + save_path + "alass_debug.log", logBuffer); } catch(e) {}
+                    var sMain = subBlocks[0].delay;
+                    var sSplit = subBlocks.length > 1 ? ", " + subBlocks.length + " splits" : "";
+                    notify("Sub Synced (" + (sMain > 0 ? "+" : "") + sMain.toFixed(2) + "s" + sSplit + ") — Refining via audio...", 4);
+                    runAudioStage(subBlocks);
+                } else {
+                    if (err) print("[Dual Subs] Sub-to-Sub alass error: " + err);
+                    notify("Sub sync failed — trying audio VAD...", 3);
+                    runAudioStage(null);
+                }
+            });
+        } else {
+            notify("No secondary sub — syncing via audio VAD...", 4);
+            runAudioStage(null);
+        }
+    }
+
+    if (needsExtraction) {
+        notify("Extracting subtitle tracks for alass...", 2);
+        mp.command_native_async({
+            name: "subprocess",
+            capture_stdout: true,
+            capture_stderr: true,
+            args: ffmpegArgs
+        }, function(success, result, error) {
+            if (success && result && result.status === 0) {
+                startPipeline();
+            } else {
+                notify("FFmpeg subtitle extraction failed before alass.", 5);
+                if (result && result.stderr) print("[Dual Subs] Extraction stderr: " + result.stderr);
+            }
+        });
+    } else {
+        startPipeline();
+    }
 }
 
 // 4. FFmpeg Smart Probe Engine
@@ -344,25 +770,35 @@ function fastScaleAssInPlace(filePath, multiplier) {
     return true;
 }
 
-function getActiveMergedTrackPath() {
+function getActiveExternalAssPath() {
     var tracks = mp.get_property_native("track-list");
     if (!tracks) return null;
     for (var i = 0; i < tracks.length; i++) {
         if (tracks[i].type === "sub" && tracks[i].selected && tracks[i].external && tracks[i]["external-filename"]) {
             var fn = tracks[i]["external-filename"];
-            if (fn.indexOf("merged_live.ass") !== -1 || fn.indexOf("jimaku_live_track.ass") !== -1) return fn;
             if (fn.toLowerCase().indexOf(".ass") !== -1 || fn.toLowerCase().indexOf(".ssa") !== -1) return fn;
         }
     }
     return null;
 }
+var getActiveMergedTrackPath = getActiveExternalAssPath;
 
 function isMergedTrackActive() {
-    return getActiveMergedTrackPath() !== null;
+    var tracks = mp.get_property_native("track-list");
+    if (!tracks) return false;
+    for (var i = 0; i < tracks.length; i++) {
+        if (tracks[i].type === "sub" && tracks[i].selected && tracks[i].external && tracks[i]["external-filename"]) {
+            var fn = tracks[i]["external-filename"];
+            if (fn.toLowerCase().indexOf("merged_live.ass") !== -1) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 function handleSmartScale(multiplier) {
-    var activePath = getActiveMergedTrackPath();
+    var activePath = getActiveExternalAssPath();
     if (activePath) {
         if (fastScaleAssInPlace(activePath, multiplier)) {
             mp.set_property("sub-ass-override", "no");
@@ -753,9 +1189,11 @@ function mergeSubtitles(signsOnly) {
     }
 }
 
+mp.add_key_binding("f11", "dual-subs-alass-sync", alassSyncPrimary);
 mp.add_key_binding("f12", "dual-subs-sync-primary", syncFirstLineToCurrentPos);
 mp.add_key_binding("ctrl+s", "burn-secondary-subs", function() { mergeSubtitles(false); });
-mp.add_key_binding("ctrl+shift+s", "burn-secondary-signs-only", function() { mergeSubtitles(true); });
+mp.add_key_binding("ctrl+alt+shift+s", "burn-secondary-signs-only", function() { mergeSubtitles(true); });
+mp.add_key_binding("ctrl+shift+alt+s", "burn-secondary-signs-only-alt", function() { mergeSubtitles(true); });
 
 // Overwrite mpv's Shift+F / Shift+G keybindings for instant pure JS primary sub scaling when merged
 mp.add_key_binding("G", "dual-subs-scale-up", function() { handleSmartScale(1.15); });

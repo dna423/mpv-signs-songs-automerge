@@ -561,6 +561,7 @@ function getFFmpegExecutable() {
     }
 
     var candidates = [
+        "~~/alass-windows64/bin/ffmpeg.exe",
         "~~/utils/ffmpeg.exe",
         "~~/ffmpeg.exe",
         "~~/utils/ffmpeg",
